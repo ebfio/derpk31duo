@@ -294,6 +294,20 @@ class Shards:
         return result
 
 
+class _CaptureMoE(torch.nn.Module):
+    """Stage-1 stub during split Attention/MoE execution: captures MoE input on host and returns zero."""
+
+    def __init__(self, dst):
+        super().__init__()
+        self.dst = dst
+        self.a = 0
+
+    def forward(self, hidden_states):
+        b = self.a + hidden_states.shape[0]
+        self.dst[self.a:b] = hidden_states.cpu()
+        return torch.zeros_like(hidden_states)
+
+
 class StreamMoE(torch.nn.Module):
     """The reference KimiSparseMoeBlock with routed experts as MXFP4 codes set from outside, and per-pick treatments.
     Experts are decoded CHUNK at a time per weight version (one kernel per matrix and chunk on a GPU)."""
@@ -520,6 +534,159 @@ class StreamMoE(torch.nn.Module):
             full = self.routed_expert_up_proj(self.routed_expert_norm((y + late).to(h.dtype)))
             self.deferred = (full - out).view(shape)
         return out.view(shape) + self.shared_experts(hidden_states)
+
+    def forward_host(self, moe_in, out_acc, device, act_batch=8):
+        """Run MoE over all N host-resident windows in one single expert-streaming pass (eliminating
+        repeated PCIe transfers when packed_cpu=True and batch < N), chunking dense projections at
+        `act_batch` to keep VRAM bounded."""
+        N, T, H = moe_in.shape
+        M = N * T
+        D = self.routed_expert_down_proj.out_features
+        u = self.universe
+        dtype = moe_in.dtype
+        wht_spec = WHT32_RECONS.get(u.recon) if u.depth < 4 else None
+        is_wht_recon = wht_spec is not None
+        is_hybrid = bool(wht_spec and wht_spec[2])
+
+        ids_list, w_list = [], []
+        need_hq = (not is_wht_recon) or (u.experts != "planes")
+        hq = torch.empty((M, D), dtype=dtype, device=device) if need_hq else None
+        hq_rot = torch.empty((M, D), dtype=dtype, device=device) if is_wht_recon else None
+
+        for a in range(0, N, act_batch):
+            b = min(N, a + act_batch)
+            xb = moe_in[a:b].to(device)
+            xf = xb.reshape(-1, H)
+            ids_b, w_b = self.route(xf)
+            ids_list.append(ids_b)
+            w_list.append(w_b)
+            hb = self.routed_expert_down_proj(xf)
+            s0, s1 = a * T, b * T
+            if hq is not None:
+                hq[s0:s1] = mx_fake_quant(hb, u.act)
+            if hq_rot is not None:
+                hq_rot[s0:s1] = mx_fake_quant(wht32(hb), u.act)
+            del xb, xf, hb
+
+        ids = torch.cat(ids_list, dim=0)
+        w = torch.cat(w_list, dim=0)
+        del ids_list, w_list
+        tr = treatments(u, ids.view(N, T, -1), w.view(N, T, -1), self.E, getattr(self, "layer", None)).view(-1, self.top_k)
+        if self.rec is not None:
+            self.rec.append((ids.to(torch.int16).cpu(), w.to(torch.float16).cpu()))
+        if self.stats is not None:
+            for t in range(NTREAT):
+                self.stats[t] += (tr == t).sum(0).cpu()
+        alive = tr != CUT
+        w_cut = torch.where(alive, 0.0, w) if (u.cut_sub == "mean" and self.mean_tab is not None) else None
+        if u.renorm:
+            total = w.sum(-1, keepdim=True)
+            w = w * alive * (total / (w * alive).sum(-1, keepdim=True).clamp_min(1e-20))
+        else:
+            w = w * alive
+
+        key = ids.reshape(-1).long() * NTREAT + tr.reshape(-1).long()
+        key = torch.where(alive.reshape(-1), key, torch.full_like(key, NTREAT * self.E))
+        order = key.argsort(stable=True)
+        bounds = torch.searchsorted(key[order], torch.arange(NTREAT * self.E + 1, device=device)).tolist()
+        tok = order // self.top_k
+        wflat = w.reshape(-1)
+        y = torch.zeros((M, D), dtype=torch.float32, device=device)
+        late = None
+        versions = {"native": ("native",), "planes": ("planes", u.depth, u.recon)}
+
+        for c in range(0, self.E, self.CHUNK):
+            ce = min(self.E, c + self.CHUNK)
+            groups = [(e, t) for e in range(c, ce) for t in (NATIVE, PLANES, DEFER, WDEFER, PDEFER)
+                      if bounds[e * NTREAT + t] != bounds[e * NTREAT + t + 1]]
+            if not groups:
+                continue
+            need = set()
+            for _, t in groups:
+                need |= {"planes"} if t in (PLANES, PDEFER) else {"native"} if t in (NATIVE, DEFER) else {"planes", "native"}
+            dec = {}
+            if "native" in need:
+                tab = self.tables(versions["native"], device)
+                dec["native"] = []
+                for m in ("w1", "w2", "w3"):
+                    p_c, s_c = self._slice_packed(m, c, ce, device)
+                    dec["native"].append(decode_stack(p_c, s_c, tab[m][c:ce], dtype))
+                    del p_c, s_c
+            if "planes" in need:
+                if is_wht_recon:
+                    gain, vm, hybrid = wht_spec
+                    dec["planes"] = []
+                    for m in ("w1", "w2", "w3"):
+                        rotate = not (hybrid and m == "w2")
+                        q_all, bp_all, ub_all, vm_all = self.wht32_cache(m, rotate, device)
+                        qc, bpc, ubc = q_all[c:ce], bp_all[c:ce], ub_all[c:ce]
+                        if qc.device != device:
+                            pin = q_all.is_pinned()
+                            qc = qc.to(device, non_blocking=pin)
+                            bpc = bpc.to(device, non_blocking=pin)
+                            ubc = ubc.to(device, non_blocking=pin)
+                        sc = vm_all[c:ce] if vm else float(gain)
+                        dec["planes"].append(decode_2p_exc0(qc, bpc, ubc, sc, dtype=dtype))
+                        del qc, bpc, ubc
+                else:
+                    tab = self.tables(versions["planes"], device)
+                    dec["planes"] = []
+                    for m in ("w1", "w2", "w3"):
+                        p_c, s_c = self._slice_packed(m, c, ce, device)
+                        dec["planes"].append(decode_stack(p_c, s_c, tab[m][c:ce], dtype))
+                        del p_c, s_c
+
+            def run_expert(v, e, sel):
+                w1, w2, w3 = (d[e - c] for d in dec[v])
+                use_wht = (v == "planes") and is_wht_recon
+                x_in = hq_rot[sel] if use_wht else hq[sel]
+                z = self.act(torch.cat((x_in @ w1.T, x_in @ w3.T), dim=-1))
+                if use_wht and not is_hybrid:
+                    z = wht32(z)
+                return mx_fake_quant(z, u.act) @ w2.T
+
+            for e, t in groups:
+                k = e * NTREAT + t
+                a0, b0 = bounds[k], bounds[k + 1]
+                sel = tok[a0:b0]
+                wt = wflat[order[a0:b0]].unsqueeze(-1)
+                if t == WDEFER:
+                    base = run_expert("planes", e, sel)
+                    y.index_add_(0, sel, base.float() * wt)
+                    late = torch.zeros_like(y) if late is None else late
+                    late.index_add_(0, sel, (run_expert("native", e, sel).float() - base.float()) * wt)
+                    continue
+                z = run_expert("planes" if t in (PLANES, PDEFER) else "native", e, sel)
+                if self.mean_acc is not None and t == NATIVE:
+                    self.mean_acc[0][e] += z.float().sum(0)
+                    self.mean_acc[1][e] += z.shape[0]
+                if t in (DEFER, PDEFER):
+                    late = torch.zeros_like(y) if late is None else late
+                    late.index_add_(0, sel, z.float() * wt)
+                else:
+                    y.index_add_(0, sel, z.float() * wt)
+            del dec
+
+        if w_cut is not None:
+            for k in range(self.top_k):
+                y += w_cut[:, k:k + 1].float() * self.mean_tab[ids[:, k].long()].float()
+        del hq, hq_rot, ids, w, tr, alive, key, order, tok, wflat
+
+        deferred = torch.empty((N, T, H), dtype=dtype) if late is not None else None
+        for a in range(0, N, act_batch):
+            b = min(N, a + act_batch)
+            s0, s1 = a * T, b * T
+            yb = y[s0:s1]
+            out_b = self.routed_expert_up_proj(self.routed_expert_norm(yb.to(dtype))).view(b - a, T, H)
+            if late is not None:
+                full_b = self.routed_expert_up_proj(self.routed_expert_norm((yb + late[s0:s1]).to(dtype))).view(b - a, T, H)
+                deferred[a:b] = (full_b - out_b).cpu()
+            xb = moe_in[a:b].to(device)
+            moe_out = out_b + self.shared_experts(xb)
+            out_acc[a:b] = (out_acc[a:b].to(device) + moe_out).cpu()
+            del xb, out_b, moe_out
+        del y, late
+        self.deferred = deferred
 
 
 def build_layer(config, ref, i):
@@ -821,7 +988,7 @@ def run(model_dir, tokens, out_dir, ref_src, universes, n_layers=None, batch=8, 
         copies = {"bf16": layer}
         for fmt, keep in sorted({(u.dense, u.dense_keep) for u in universes if u.dense != "bf16"}):
             copies[(fmt, keep)] = dense_copy(layer, fmt, keep)          # before the experts attach
-        packed = load_experts(tensors, i, E, "cpu" if packed_cpu else device, pin=packed_cpu) if moe_layer else None
+        packed = load_experts(tensors, i, E, "cpu" if packed_cpu else device, pin=False) if moe_layer else None
         del tensors
         t_load = time.time() - t0
         is_block = i % config.attn_res_block_size == 0
@@ -847,59 +1014,99 @@ def run(model_dir, tokens, out_dir, ref_src, universes, n_layers=None, batch=8, 
             new_block = store.new(hidden[s].shape, hidden[s].dtype) if is_block else None
             new_carry = None
             arriving = [c for c in pending[s] if c["arrive"] == i]
-            for a in range(0, N, batch):
-                x = hidden[s][a:a + batch].to(device)
-                B = x.shape[0]
-                if blocks[s]:
-                    br = torch.stack([b[a:a + batch].to(device).view(B * T, H) for b in blocks[s]], dim=1)
-                else:
-                    br = x.new_zeros(B * T, 0, H)
-                pred = None
-                if record and s == 0 and moe_layer:   # what a prefetch issued at this layer's start could know
-                    pred = pregate(ref, lay, x, br, min(max(pg_k), E))
-                early = [c for c in arriving if c["land"] == "mlp"]
-                if early:                                 # half-layer landing: hand the shares to the mixing hook
-                    inj = {"proj": lay.mlp_res_proj, "prefix": None, "blocks": []}
-                    for c in early:
-                        lb = c["t"][a:a + batch].to(device)
-                        stored_at = bs * (c["origin"] // bs + 1)
-                        if i < stored_at:
-                            inj["prefix"] = lb if inj["prefix"] is None else inj["prefix"] + lb
+            split_moe = moe_layer and packed_cpu and N > batch and not arriving
+            if split_moe:
+                moe_in = store.new(hidden[s].shape, hidden[s].dtype)
+                cap = _CaptureMoE(moe_in)
+                preds = [] if (record and s == 0) else None
+                lay.block_sparse_moe = cap
+                try:
+                    for a in range(0, N, batch):
+                        x = hidden[s][a:a + batch].to(device)
+                        B = x.shape[0]
+                        if blocks[s]:
+                            br = torch.stack([b[a:a + batch].to(device).view(B * T, H) for b in blocks[s]], dim=1)
                         else:
-                            inj["blocks"].append((c["origin"] // bs + 1, lb))
-                    ref._k31_inject = inj
-                y, br2 = lay(x, attention_mask=None if lay.is_linear_attn else mask, block_residual=br)
-                assert ref._k31_inject is None, "the half-layer landing hook did not fire"
-                if pred is not None:
-                    actual = moe.rec[-1][0].to(device).long()            # this batch's true picks, by rank
+                            br = x.new_zeros(B * T, 0, H)
+                        if preds is not None:
+                            lay.block_sparse_moe = moe
+                            preds.append(pregate(ref, lay, x, br, min(max(pg_k), E)).cpu())
+                            lay.block_sparse_moe = cap
+                        cap.a = a
+                        y, br2 = lay(x, attention_mask=None if lay.is_linear_attn else mask, block_residual=br)
+                        new_h[a:a + batch] = y.cpu()
+                        if is_block:
+                            new_block[a:a + batch] = br2[:, -1].view(B, T, H).cpu()
+                        del x, br, y, br2
+                finally:
+                    lay.block_sparse_moe = moe
+                moe.forward_host(moe_in, new_h, device, act_batch=batch)
+                del moe_in
+                if preds is not None:
+                    actual = moe.rec[-1][0].to(device).long()
+                    pred_all = torch.cat(preds, dim=0).to(device)
                     for k in pg_k:
-                        hit = (actual.unsqueeze(-1) == pred[:, :k].unsqueeze(1)).any(-1)
+                        hit = (actual.unsqueeze(-1) == pred_all[:, :k].unsqueeze(1)).any(-1)
                         pg_hits[k][i] += hit.sum(0).cpu()
                     pg_rows[i] += actual.shape[0]
-
-                done = br2[:, -1].view(B, T, H) if is_block else None   # the block stored at this layer
-                for c in arriving:                        # late shares land where their origin layer's output went
-                    lb = c["t"][a:a + batch].to(device)
-                    stored_at = bs * (c["origin"] // bs + 1)               # the layer that stores the origin's block
-                    if c["land"] == "mlp":                # already added inside the layer (before its MoE); only a
-                        if i > stored_at:                 # block stored earlier needs its host copy completed too
-                            blocks[s][c["origin"] // bs + 1][a:a + batch] += lb.cpu()
-                        continue
-                    if i < stored_at:
-                        y = y + lb                        # its block is still the running sum
-                    elif i == stored_at:
-                        done = done + lb                  # its block is being stored now
-                    else:                                 # stored earlier: complete the stored state in place
-                        blocks[s][c["origin"] // bs + 1][a:a + batch] += lb.cpu()
-                if moe_layer and moe.deferred is not None:
-                    if new_carry is None:
-                        new_carry = store.new(hidden[s].shape, hidden[s].dtype)
-                        new_carry.zero_()
-                    new_carry[a:a + batch] = moe.deferred.cpu()
+                    del actual, pred_all, preds
+                if moe.deferred is not None:
+                    new_carry = store.copy(moe.deferred)
                     moe.deferred = None
-                new_h[a:a + batch] = y.cpu()
-                if is_block:
-                    new_block[a:a + batch] = done.cpu()
+            else:
+                for a in range(0, N, batch):
+                    x = hidden[s][a:a + batch].to(device)
+                    B = x.shape[0]
+                    if blocks[s]:
+                        br = torch.stack([b[a:a + batch].to(device).view(B * T, H) for b in blocks[s]], dim=1)
+                    else:
+                        br = x.new_zeros(B * T, 0, H)
+                    pred = None
+                    if record and s == 0 and moe_layer:   # what a prefetch issued at this layer's start could know
+                        pred = pregate(ref, lay, x, br, min(max(pg_k), E))
+                    early = [c for c in arriving if c["land"] == "mlp"]
+                    if early:                                 # half-layer landing: hand the shares to the mixing hook
+                        inj = {"proj": lay.mlp_res_proj, "prefix": None, "blocks": []}
+                        for c in early:
+                            lb = c["t"][a:a + batch].to(device)
+                            stored_at = bs * (c["origin"] // bs + 1)
+                            if i < stored_at:
+                                inj["prefix"] = lb if inj["prefix"] is None else inj["prefix"] + lb
+                            else:
+                                inj["blocks"].append((c["origin"] // bs + 1, lb))
+                        ref._k31_inject = inj
+                    y, br2 = lay(x, attention_mask=None if lay.is_linear_attn else mask, block_residual=br)
+                    assert ref._k31_inject is None, "the half-layer landing hook did not fire"
+                    if pred is not None:
+                        actual = moe.rec[-1][0].to(device).long()            # this batch's true picks, by rank
+                        for k in pg_k:
+                            hit = (actual.unsqueeze(-1) == pred[:, :k].unsqueeze(1)).any(-1)
+                            pg_hits[k][i] += hit.sum(0).cpu()
+                        pg_rows[i] += actual.shape[0]
+
+                    done = br2[:, -1].view(B, T, H) if is_block else None   # the block stored at this layer
+                    for c in arriving:                        # late shares land where their origin layer's output went
+                        lb = c["t"][a:a + batch].to(device)
+                        stored_at = bs * (c["origin"] // bs + 1)               # the layer that stores the origin's block
+                        if c["land"] == "mlp":                # already added inside the layer (before its MoE); only a
+                            if i > stored_at:                 # block stored earlier needs its host copy completed too
+                                blocks[s][c["origin"] // bs + 1][a:a + batch] += lb.cpu()
+                            continue
+                        if i < stored_at:
+                            y = y + lb                        # its block is still the running sum
+                        elif i == stored_at:
+                            done = done + lb                  # its block is being stored now
+                        else:                                 # stored earlier: complete the stored state in place
+                            blocks[s][c["origin"] // bs + 1][a:a + batch] += lb.cpu()
+                    if moe_layer and moe.deferred is not None:
+                        if new_carry is None:
+                            new_carry = store.new(hidden[s].shape, hidden[s].dtype)
+                            new_carry.zero_()
+                        new_carry[a:a + batch] = moe.deferred.cpu()
+                        moe.deferred = None
+                    new_h[a:a + batch] = y.cpu()
+                    if is_block:
+                        new_block[a:a + batch] = done.cpu()
             hidden[s] = new_h
             pending[s] = [c for c in pending[s] if c["arrive"] != i]
             if new_carry is not None:

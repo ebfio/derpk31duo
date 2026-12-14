@@ -212,6 +212,13 @@ def test_stream_moe_gpu_cache_reuse():
                 moe.packed, moe.universe, moe.layer = packed, u, 1
                 y1, y2 = moe(x1), moe(x2)
                 assert torch.isfinite(y1).all() and torch.isfinite(y2).all(), f"{u.name} non-finite"
+                # Verify forward_host matches batched forward() identically
+                x_all = torch.cat((x1, x2), dim=0).cpu()
+                acc = torch.zeros_like(x_all)
+                moe.forward_host(x_all, acc, dev, act_batch=2)
+                ref_cat = torch.cat((y1, y2), dim=0).cpu()
+                max_d = float((acc.float() - ref_cat.float()).abs().max().item())
+                assert max_d <= 2e-2, f"{u.name} forward_host vs forward diff {max_d:.3e}"
     finally:
         k31_stream.pack_2p_exc0 = orig_pack
 

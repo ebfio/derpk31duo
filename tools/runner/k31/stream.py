@@ -1234,22 +1234,29 @@ def score(final, tokens, head, device, dump=None):
         V = head.shape[0]
         full = np.lib.format.open_memmap(dump, mode="w+", dtype=np.uint16, shape=(N, T, V))
     head = head.float()                                        # logits in fp32 (a bf16 GEMM rounds them to ~0.06)
+    t_step = 512                                               # keeps [t_step, V] fp64 buffers < 3.5 GiB on 16 GiB GPUs
     for n in range(N):
         nxt = tokens[n, 1:].to(device)
-        lp0 = F.log_softmax((final[0, n].to(device).float() @ head.T).double(), dim=-1)
-        a0 = lp0.argmax(-1)
-        p0 = lp0.exp()
-        v, i = lp0.topk(REF_K, dim=-1)
-        ref_lp[n], ref_id[n] = v.float().cpu(), i.int().cpu()
-        if full is not None:
-            full[n] = lp0.to(torch.bfloat16).view(torch.int16).cpu().numpy().view(np.uint16)
-        for s in range(S):
-            lp = lp0 if s == 0 else F.log_softmax((final[s, n].to(device).float() @ head.T).double(), dim=-1)
-            kl[s, n] = (p0 * (lp0 - lp)).sum(-1).cpu()
-            kl_top[s, n] = _coarse_kl(lp0, lp).cpu()
-            top1[s, n] = (lp.argmax(-1) == a0).cpu()
-            nll[s, n] = -lp[:-1].gather(1, nxt.unsqueeze(1)).squeeze(1).cpu()
-            del lp
+        for t0 in range(0, T, t_step):
+            t1 = min(T, t0 + t_step)
+            n1 = min(t1, T - 1)
+            lp0 = F.log_softmax((final[0, n, t0:t1].to(device).float() @ head.T).double(), dim=-1)
+            a0 = lp0.argmax(-1)
+            p0 = lp0.exp()
+            v, i = lp0.topk(REF_K, dim=-1)
+            ref_lp[n, t0:t1], ref_id[n, t0:t1] = v.float().cpu(), i.int().cpu()
+            if full is not None:
+                full[n, t0:t1] = lp0.to(torch.bfloat16).view(torch.int16).cpu().numpy().view(np.uint16)
+            for s in range(S):
+                lp = lp0 if s == 0 else F.log_softmax((final[s, n, t0:t1].to(device).float() @ head.T).double(), dim=-1)
+                kl[s, n, t0:t1] = (p0 * (lp0 - lp)).sum(-1).cpu()
+                kl_top[s, n, t0:t1] = _coarse_kl(lp0, lp).cpu()
+                top1[s, n, t0:t1] = (lp.argmax(-1) == a0).cpu()
+                if n1 > t0:
+                    nll[s, n, t0:n1] = -lp[:n1 - t0].gather(1, nxt[t0:n1].unsqueeze(1)).squeeze(1).cpu()
+                if s != 0:
+                    del lp
+            del lp0, a0, p0, v, i
     if full is not None:
         full.flush()
     return dict(kl=kl, top1=top1, nll=nll, ref_lp=ref_lp, ref_id=ref_id, kl_top64=kl_top)

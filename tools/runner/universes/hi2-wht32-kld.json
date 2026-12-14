@@ -1,0 +1,11 @@
+[
+  {"name": "official-w4a8", "reference": true, "experts": "native", "act": "mxfp8"},
+  {"name": "p2-trick", "experts": "planes", "depth": 2, "recon": "trick", "act": "mxfp8"},
+  {"name": "p2-wht32-g10", "experts": "planes", "depth": 2, "recon": "wht32_2p", "act": "mxfp8"},
+  {"name": "p2-wht32-g11", "experts": "planes", "depth": 2, "recon": "wht32_2p_g11", "act": "mxfp8"},
+  {"name": "p2-wht32-g12", "experts": "planes", "depth": 2, "recon": "wht32_2p_g12", "act": "mxfp8"},
+  {"name": "p2-wht32-vm", "experts": "planes", "depth": 2, "recon": "wht32_2p_vm", "act": "mxfp8"},
+  {"name": "p2-wht32-hybrid", "experts": "planes", "depth": 2, "recon": "wht32_2p_hybrid", "act": "mxfp8"},
+  {"name": "p3-trick", "experts": "planes", "depth": 3, "recon": "trick", "act": "mxfp8"},
+  {"name": "p3-trick-vm", "experts": "planes", "depth": 3, "recon": "trick_vm", "act": "mxfp8"}
+]

@@ -11,6 +11,8 @@
   scale, as in the OCP MX spec: "mxfp8" (FP8 E4M3 elements, the activation format K3.1 was trained with) and "fp6"
   (FP6 E2M3 elements, a dense-weight candidate).
 """
+import math
+
 import torch
 
 FP4 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
@@ -73,6 +75,11 @@ def plane_table(codes: torch.Tensor, scale: torch.Tensor, depth: int, recon: str
         return gain * fill
     if recon == "trick":
         return _trick_table(depth, dev)
+    if recon == "trick_vm":
+        trick = _trick_table(depth, dev)
+        den = (count * trick * trick).sum()
+        gain = torch.sqrt((count * m * m).sum() / den) if den > 0 else torch.zeros((), dtype=torch.float64, device=dev)
+        return gain * trick
     raise ValueError(f"unknown reconstruction {recon!r}")
 
 
@@ -89,10 +96,12 @@ def decode_planes(packed: torch.Tensor, scale: torch.Tensor, depth: int, recon: 
 
 
 def plane_tables(packed: torch.Tensor, scale: torch.Tensor, depth: int, recon: str = "centroid",
-                 chunk: int = 8) -> torch.Tensor:
+                 chunk: int = 8, device=None) -> torch.Tensor:
     """plane_table for a stack of experts at once: packed [E, out, in/2], scale [E, out, in/32] -> float32 [E, 8]
-    (no host syncs; `chunk` experts at a time bound the transient memory)."""
-    E, dev = packed.shape[0], packed.device
+    (no host syncs; `chunk` experts at a time bound the transient memory). If `device` is given (e.g. CUDA with
+    CPU-resident packed experts), statistics are computed on `device` in chunks and the table is returned there."""
+    E = packed.shape[0]
+    dev = packed.device if device is None else torch.device(device)
     m = MAG.to(dev)
     if depth >= 4:
         return m.float().expand(E, 8).contiguous()
@@ -101,7 +110,7 @@ def plane_tables(packed: torch.Tensor, scale: torch.Tensor, depth: int, recon: s
     cell = torch.arange(8, device=dev) >> (4 - depth)
     ncell = 1 << (depth - 1)
     fill = torch.tensor(ONES[depth], dtype=torch.float64, device=dev) if recon == "onesfill" else None
-    count = _energy_counts(packed, scale)                                     # [E, 8]
+    count = _energy_counts(packed, scale, compute_device=dev, chunk=chunk)        # [E, 8]
     if recon == "centroid":
         num = torch.zeros(E, ncell, dtype=torch.float64, device=dev).index_add_(1, cell, count * m)
         den = torch.zeros(E, ncell, dtype=torch.float64, device=dev).index_add_(1, cell, count)
@@ -109,6 +118,11 @@ def plane_tables(packed: torch.Tensor, scale: torch.Tensor, depth: int, recon: s
     elif recon == "onesfill":
         gain = (count * m * fill).sum(1, keepdim=True) / (count * fill * fill).sum(1, keepdim=True)
         out = gain * fill
+    elif recon == "trick_vm":
+        trick = _trick_table(depth, dev)
+        gain = torch.sqrt((count * m * m).sum(1, keepdim=True)
+                          / (count * trick * trick).sum(1, keepdim=True).clamp_min(1e-300))
+        out = gain * trick
     else:
         raise ValueError(f"unknown reconstruction {recon!r}")
     return out.float()
@@ -171,11 +185,21 @@ except Exception:                                 # no triton (or no GPU backend
     HAVE_TRITON = False
 
 
-def _energy_counts(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def _energy_counts(packed: torch.Tensor, scale: torch.Tensor, compute_device=None, chunk: int = 32) -> torch.Tensor:
     """float64 [E, 8]: per expert matrix, the count of each magnitude code weighted by its block's squared scale
     relative to the matrix's largest (the weights plane_table fits); one Triton histogram pass on a GPU."""
     E, R, half = packed.shape
     cols = half * 2
+    dev = packed.device if compute_device is None else torch.device(compute_device)
+    if dev != packed.device:
+        out = torch.empty(E, 8, dtype=torch.float64, device=dev)
+        step = max(1, chunk)
+        for a in range(0, E, step):
+            b = min(E, a + step)
+            p = packed[a:b].to(dev, non_blocking=packed.is_pinned())
+            s = scale[a:b].to(dev, non_blocking=scale.is_pinned())
+            out[a:b] = _energy_counts(p, s)
+        return out
     if packed.is_cuda and HAVE_TRITON and cols % 256 == 0 and R % 32 == 0:
         smax = scale.view(E, -1).amax(1).to(torch.int32).contiguous()
         hist = torch.zeros(E, 256, dtype=torch.int32, device=packed.device)
@@ -276,3 +300,155 @@ def nvfp4_fake_quant(x: torch.Tensor) -> torch.Tensor:
 def relative_mse(w: torch.Tensor, ref: torch.Tensor) -> float:
     w, ref = w.double(), ref.double()
     return float(((w - ref) ** 2).sum() / (ref ** 2).sum())
+
+
+def _make_h32() -> torch.Tensor:
+    h = torch.ones((1, 1), dtype=torch.float64)
+    for _ in range(5):
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return h / math.sqrt(32.0)
+
+
+_H32_F64 = _make_h32()
+_H32_CACHE: dict = {}
+_2P_GRID_CACHE: dict = {}
+_2P_N_EXP = 10
+
+
+def _h32(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    h = _H32_CACHE.get(key)
+    if h is None:
+        h = _H32_F64.to(device=device, dtype=dtype).contiguous()
+        _H32_CACHE[key] = h
+    return h
+
+
+def wht32(x: torch.Tensor) -> torch.Tensor:
+    """Exact orthogonal normalized Walsh-Hadamard transform along the last dimension (K % 32 == 0).
+    Uses a precomputed [32, 32] matrix H_32 / sqrt(32) cached per (device, dtype)."""
+    if x.shape[-1] % 32 != 0:
+        raise ValueError(f"wht32 requires last dim divisible by 32, got {tuple(x.shape)}")
+    h = _h32(x.device, x.dtype)
+    return (x.reshape(*x.shape[:-1], -1, 32) @ h).reshape(x.shape)
+
+
+def _2p_grid(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    pair = _2P_GRID_CACHE.get(device)
+    if pair is None:
+        pow2 = torch.exp2(torch.arange(_2P_N_EXP, device=device, dtype=torch.float32))
+        g_base = torch.stack((pow2, 1.5 * pow2), dim=1).reshape(-1).contiguous()   # [2*N_EXP]
+        t_base = (2.5 * g_base).contiguous()                                       # exact binary floats
+        pair = (g_base, t_base)
+        _2P_GRID_CACHE[device] = pair
+    return pair
+
+
+def _quant_2p_exc0_rows(x: torch.Tensor) -> torch.Tensor:
+    """Quantize FP32 [N, K] (K % 32 == 0) using exact per-row k2_exc0 1-bit UE8M0 exponent window
+    (exp in {base, base+1}, base in [0, 253]) and per-32-block 2-preset {1.0, 4.0} | {1.5, 6.0} (0 exceptions)."""
+    N, K = x.shape
+    B = K // 32
+    dev = x.device
+    xb = x.reshape(N, B, 32)
+    y = xb.abs()
+    rms = torch.sqrt((y * y).mean(dim=(1, 2)))
+    n_exp = _2P_N_EXP
+    u_hi = torch.floor(torch.log2(rms.clamp_min(2.0 ** -126))).clamp(-127 + n_exp - 1, 127)
+    u_0 = u_hi - (n_exp - 1)                                                       # [N], in [-127, 127 - n_exp + 1]
+    y_s = y * torch.exp2(-u_0).view(N, 1, 1)                                       # exact power-of-two rescaling
+    g_base, t_base = _2p_grid(dev)
+    M = 2 * n_exp
+    NB = N * B
+    bins_f = torch.bucketize(y_s, t_base, right=True).reshape(NB, 32)              # 0..M; bin > j <=> y >= 2.5*g_j
+    ys_f = y_s.reshape(NB, 32)
+    cnt = torch.zeros((NB, M + 1), dtype=torch.float32, device=dev)
+    sy = torch.zeros((NB, M + 1), dtype=torch.float32, device=dev)
+    cnt.scatter_add_(1, bins_f, torch.ones_like(ys_f))
+    sy.scatter_add_(1, bins_f, ys_f)
+    n_hi = cnt[:, 1:].flip(1).cumsum(1).flip(1)                                    # [NB, M]
+    s_hi = sy[:, 1:].flip(1).cumsum(1).flip(1)                                     # [NB, M]
+    s_y = ys_f.sum(dim=1, keepdim=True)                                            # [NB, 1]
+    score = g_base * (g_base * (32.0 + 15.0 * n_hi) - 2.0 * (s_y + 3.0 * s_hi))    # MSE - sum(y_s^2), exact up to const
+    score = score.view(N, B, n_exp, 2)
+    e_exp = torch.minimum(score[..., 0], score[..., 1])                            # [N, B, n_exp]
+    best_p = (score[..., 1] < score[..., 0]).long()                                # [N, B, n_exp]
+    row_score = torch.minimum(e_exp[:, :, :-1], e_exp[:, :, 1:]).sum(dim=1)        # [N, n_exp - 1]
+    k_star = row_score.argmin(dim=1)                                               # [N], optimal base index
+    idx0 = k_star.view(N, 1, 1).expand(N, B, 1)
+    e0 = e_exp.gather(2, idx0).squeeze(2)
+    e1 = e_exp.gather(2, idx0 + 1).squeeze(2)
+    use_hi = (e1 < e0).long()                                                      # [N, B], 0 or 1
+    k_blk = k_star.unsqueeze(1) + use_hi                                           # [N, B]
+    p_blk = best_p.gather(2, k_blk.unsqueeze(2)).squeeze(2)                        # [N, B], 0 or 1
+    u_blk = u_0.unsqueeze(1) + k_blk.float()
+    g_blk = (torch.exp2(u_blk) * torch.where(p_blk == 0, 1.0, 1.5)).unsqueeze(-1)  # [N, B, 1]
+    q_mag = torch.where(y < 2.5 * g_blk, g_blk, 4.0 * g_blk)
+    zero_row = rms == 0
+    if zero_row.any():
+        q_mag = torch.where(zero_row.view(N, 1, 1), torch.full((1, 1, 1), 2.0 ** -127, device=dev), q_mag)
+    return torch.where(xb < 0, -q_mag, q_mag).reshape(N, K)
+
+
+def _quant_2p_exc0(W: torch.Tensor, rotate: bool, gain: float = 1.0, vm: bool = False,
+                   _strip_elems: int = 4 << 20) -> torch.Tensor:
+    """Vectorized 2-preset {1.0, 4.0}|{1.5, 6.0} exc0 quantizer over [..., out, in] in FP32 with bounded workspace."""
+    if W.ndim < 2 or W.shape[-1] % 32 != 0:
+        raise ValueError(f"2p_exc0 requires [..., out, in] with in % 32 == 0, got {tuple(W.shape)}")
+    shape = W.shape
+    R, K = shape[-2], shape[-1]
+    W3 = W.reshape(-1, R, K)
+    C = W3.shape[0]
+    out = torch.empty_like(W3)
+    strip_elems = max(K, _strip_elems)                                             # ~16 MB FP32 strip -> <100 MB scratch
+    row_step = max(1, strip_elems // K)
+    if not vm:
+        W2 = W3.reshape(C * R, K)
+        out2 = out.reshape(C * R, K)
+        for r0 in range(0, C * R, row_step):
+            r1 = min(C * R, r0 + row_step)
+            x = W2[r0:r1].float()
+            if rotate:
+                x = wht32(x)
+            q = _quant_2p_exc0_rows(x)
+            if gain != 1.0:
+                q = q * gain
+            out2[r0:r1] = q.to(out.dtype)
+    elif R * K <= strip_elems:
+        c_step = max(1, strip_elems // (R * K))
+        for c0 in range(0, C, c_step):
+            c1 = min(C, c0 + c_step)
+            x_raw = W3[c0:c1].float()
+            x = wht32(x_raw) if rotate else x_raw
+            q = _quant_2p_exc0_rows(x.reshape(-1, K)).reshape(c1 - c0, R, K)
+            w_norm = torch.sqrt((x_raw * x_raw).sum(dim=(1, 2), dtype=torch.float64))
+            q_norm = torch.sqrt((q * q).sum(dim=(1, 2), dtype=torch.float64)).clamp_min(1e-300)
+            scale = (w_norm / q_norm).to(torch.float32).view(-1, 1, 1)
+            out[c0:c1] = (q * scale).to(out.dtype)
+    else:
+        for c in range(C):
+            q_mat = torch.empty((R, K), dtype=torch.float32, device=W.device)
+            w_sq = torch.zeros((), dtype=torch.float64, device=W.device)
+            q_sq = torch.zeros((), dtype=torch.float64, device=W.device)
+            for r0 in range(0, R, row_step):
+                r1 = min(R, r0 + row_step)
+                x_raw = W3[c, r0:r1].float()
+                w_sq += (x_raw * x_raw).sum(dtype=torch.float64)
+                x = wht32(x_raw) if rotate else x_raw
+                q = _quant_2p_exc0_rows(x)
+                q_sq += (q * q).sum(dtype=torch.float64)
+                q_mat[r0:r1] = q
+            scale = torch.sqrt(w_sq / q_sq.clamp_min(1e-300)).to(torch.float32)
+            out[c] = (q_mat * scale).to(out.dtype)
+    return out.reshape(shape)
+
+
+def quant_wht32_2p_exc0(W: torch.Tensor, gain: float = 1.0, vm: bool = False) -> torch.Tensor:
+    """WHT-32 rotated 2-preset {1.0, 4.0}|{1.5, 6.0} k2_exc0 quantizer (0 exceptions per row).
+    Returns quantized weights in the WHT-32 rotated basis, scaled by per-matrix ||W||_F / ||W_q_rot||_F if vm else gain."""
+    return _quant_2p_exc0(W, rotate=True, gain=gain, vm=vm)
+
+
+def quant_unrot_2p_exc0(W: torch.Tensor, gain: float = 1.0, vm: bool = False) -> torch.Tensor:
+    """Unrotated 2-preset {1.0, 4.0}|{1.5, 6.0} k2_exc0 quantizer (0 exceptions per row; used for w2 in hybrid)."""
+    return _quant_2p_exc0(W, rotate=False, gain=gain, vm=vm)

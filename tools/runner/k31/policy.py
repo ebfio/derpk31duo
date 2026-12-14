@@ -38,6 +38,8 @@ import torch
 NATIVE, PLANES, CUT, DEFER, WDEFER, PDEFER = 0, 1, 2, 3, 4, 5        # PDEFER: the 2-bit output, landing `late` later
 NTREAT = 6
 MODES = {"planes": PLANES, "cut": CUT, "defer": DEFER, "wdefer": WDEFER, "pdefer": PDEFER}
+RECONS = ("centroid", "onesfill", "trick", "trick_vm",
+          "wht32_2p", "wht32_2p_g11", "wht32_2p_g12", "wht32_2p_vm", "wht32_2p_hybrid")
 
 
 @dataclass
@@ -45,7 +47,7 @@ class Universe:
     name: str = "native"
     experts: str = "native"     # native | planes | hotcut | static (a fixed set per layer from `rank`)
     depth: int = 2              # bit planes for PLANES picks
-    recon: str = "centroid"     # centroid | onesfill | trick (the engine's stager: ones-fill, power-of-two gain)
+    recon: str = "centroid"     # centroid | onesfill | trick | trick_vm | wht32_2p | wht32_2p_g11 | wht32_2p_g12 | wht32_2p_vm | wht32_2p_hybrid
     act: str = "bf16"           # routed experts' input activations: bf16 | mxfp8
     dense: str = "bf16"         # non-expert matrices (not the router): bf16 | mxfp8 | fp6 | fp8b128 (vLLM fp8_per_block) | fp8b128w (its weights, BF16 inputs) | int8g128 (W8A16) | f32 | bf16noise (noise-floor tests)
     hot: int = 125
@@ -175,6 +177,7 @@ def load_universes(path: str | None) -> list[Universe]:
         assert u.miss in MODES and u.mid_mode in MODES, u
         assert u.strong_mode in ("planes", "wdefer") and u.warm_mode in ("planes", "wdefer"), u
         assert u.experts in ("native", "planes", "hotcut", "static") and u.late >= 1 and u.land in ("layer", "mlp"), u
+        assert u.recon in RECONS, f"{u.name}: unknown recon {u.recon!r}"
         assert u.experts != "static" or u.rank, f"{u.name}: static experts need a rank file"
         assert u.promote < 0 or (u.experts == "hotcut" and u.rank), \
             f"{u.name}: budgeted promotion is for hotcut with a rank file (its start set)"

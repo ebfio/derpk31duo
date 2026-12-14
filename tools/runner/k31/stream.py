@@ -43,8 +43,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from k31.formats import (MAG, decode_stack, mx_fake_quant, plane_tables, quant_unrot_2p_exc0, quant_wht32_2p_exc0,
-                         wht32)
+from k31.formats import (MAG, decode_2p_exc0, decode_stack, mx_fake_quant, pack_2p_exc0, plane_tables, wht32)
 from k31.policy import CUT, DEFER, NATIVE, NTREAT, PDEFER, PLANES, WDEFER, as_dicts, load_universes, treatments
 
 PREFIX = "language_model.model."
@@ -359,6 +358,51 @@ class StreamMoE(torch.nn.Module):
             s = s.to(dev, non_blocking=s_all.is_pinned())
         return p, s
 
+    def wht32_cache(self, m, rotate, device):
+        """Per-layer 2-bit k2_exc0 packed cache for (matrix, rotate): built lazily ONCE per layer on `device`,
+        stored on self.packed[m][0].device (CPU pinned RAM when --packed-cpu, else GPU), and freed automatically
+        when the layer finishes and self.packed is dropped."""
+        cache = self.packed.setdefault("wht32_cache", {})
+        key = (m, bool(rotate))
+        entry = cache.get(key)
+        if entry is not None:
+            return entry
+        dev = torch.device(device)
+        p_all, _ = self.packed[m]
+        store_dev = p_all.device
+        E, R, half = p_all.shape
+        K = half * 2
+        B = K // 32
+        q_all = torch.empty((E, R, K // 4), dtype=torch.uint8, device=store_dev)
+        bp_all = torch.empty((E, R, B), dtype=torch.uint8, device=store_dev)
+        ub_all = torch.empty((E, R), dtype=torch.int16, device=store_dev)
+        if store_dev.type == "cpu" and p_all.is_pinned():
+            try:
+                q_all = q_all.pin_memory()
+                bp_all = bp_all.pin_memory()
+                ub_all = ub_all.pin_memory()
+            except RuntimeError:
+                pass
+        vm_all = torch.empty((E,), dtype=torch.float32, device=dev)
+        native_tab = self.tables(("native",), dev)[m]
+        dec_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+        step = max(1, min(self.CHUNK, 16))
+        for a in range(0, E, step):
+            b = min(E, a + step)
+            p_c, s_c = self._slice_packed(m, a, b, dev)
+            w_nat = decode_stack(p_c, s_c, native_tab[a:b], dec_dtype)
+            del p_c, s_c
+            qp, bpc, ubc, vmc = pack_2p_exc0(w_nat, rotate=rotate)
+            del w_nat
+            q_all[a:b].copy_(qp)
+            bp_all[a:b].copy_(bpc)
+            ub_all[a:b].copy_(ubc)
+            vm_all[a:b].copy_(vmc)
+            del qp, bpc, ubc, vmc
+        entry = (q_all, bp_all, ub_all, vm_all)
+        cache[key] = entry
+        return entry
+
     def forward(self, hidden_states):
         shape = hidden_states.shape
         B, T = shape[0], shape[1]
@@ -415,21 +459,18 @@ class StreamMoE(torch.nn.Module):
                 if is_wht_recon:
                     gain, vm, hybrid = wht_spec
                     dec["planes"] = []
-                    native_tab = None if "native" in dec else self.tables(versions["native"], dev)
-                    for idx, m in enumerate(("w1", "w2", "w3")):
-                        if "native" in dec:
-                            w_nat = dec["native"][idx]
-                        else:
-                            p_c, s_c = self._slice_packed(m, c, ce, dev)
-                            w_nat = decode_stack(p_c, s_c, native_tab[m][c:ce], h.dtype)
-                            del p_c, s_c
-                        if hybrid and m == "w2":
-                            w_q = quant_unrot_2p_exc0(w_nat, gain=gain, vm=vm)
-                        else:
-                            w_q = quant_wht32_2p_exc0(w_nat, gain=gain, vm=vm)
-                        if "native" not in dec:
-                            del w_nat
-                        dec["planes"].append(w_q)
+                    for m in ("w1", "w2", "w3"):
+                        rotate = not (hybrid and m == "w2")
+                        q_all, bp_all, ub_all, vm_all = self.wht32_cache(m, rotate, dev)
+                        qc, bpc, ubc = q_all[c:ce], bp_all[c:ce], ub_all[c:ce]
+                        if qc.device != dev:
+                            pin = q_all.is_pinned()
+                            qc = qc.to(dev, non_blocking=pin)
+                            bpc = bpc.to(dev, non_blocking=pin)
+                            ubc = ubc.to(dev, non_blocking=pin)
+                        sc = vm_all[c:ce] if vm else float(gain)
+                        dec["planes"].append(decode_2p_exc0(qc, bpc, ubc, sc, dtype=h.dtype))
+                        del qc, bpc, ubc
                 else:
                     tab = self.tables(versions["planes"], dev)
                     dec["planes"] = []

@@ -17,8 +17,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER_DIR = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, RUNNER_DIR)
 
-from k31.formats import (_quant_2p_exc0, decode_mxfp4, decode_planes, mx_fake_quant, plane_table,  # noqa: E402
-                         plane_tables, quant_unrot_2p_exc0, quant_wht32_2p_exc0, relative_mse, wht32)
+from k31.formats import (_quant_2p_exc0, _quant_2p_exc0_ref, decode_2p_exc0, decode_mxfp4, decode_planes,  # noqa: E402
+                         mx_fake_quant, pack_2p_exc0, plane_table, plane_tables, quant_unrot_2p_exc0,
+                         quant_wht32_2p_exc0, relative_mse, wht32)
 from k31.policy import Universe, load_universes  # noqa: E402
 from k31.stream import PREFIX, Shards, StreamMoE  # noqa: E402
 
@@ -178,6 +179,14 @@ def test_k2_exc0_legality_and_optimality():
     Wq_bf16 = quant_wht32_2p_exc0(W_nat.to(torch.bfloat16), gain=1.0, vm=False)
     assert Wq_bf16.dtype == torch.bfloat16
     assert torch.allclose(Wq_bf16.float(), Wq_rot.to(torch.bfloat16).float(), rtol=1e-4, atol=1e-6)
+
+    # pack_2p_exc0 + decode_2p_exc0 matches _quant_2p_exc0_ref bit-for-bit on CPU
+    for rot in (True, False):
+        qp, bp, ub, vms = pack_2p_exc0(W_nat, rotate=rot)
+        for gain, vm in ((1.0, False), (1.10, False), (1.20, False), (1.0, True)):
+            dec = decode_2p_exc0(qp, bp, ub, vms if vm else gain, dtype=torch.float32)
+            ref = _quant_2p_exc0_ref(W_nat, rotate=rot, gain=gain, vm=vm)
+            assert torch.equal(dec, ref), f"CPU pack/decode mismatch rot={rot} gain={gain} vm={vm}"
     print(f"PASS k2_exc0 legality ({n_rot} rot + {n_unrot} unrot blocks, 0 exceptions) & exact brute-force MSE optimality")
 
 

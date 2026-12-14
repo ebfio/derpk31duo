@@ -180,6 +180,137 @@ try:
         h = tl.histogram(tl.reshape(key, (BLOCK_R * BLOCK_C,)), 256)
         tl.atomic_add(hist_ptr + e * 256 + tl.arange(0, 256), h)
 
+    @triton.jit
+    def _k2_exc0_scores_kernel(x_ptr, u0_ptr, e_exp_ptr, best_p_mask_ptr,
+                               K, B, BLOCK_B: tl.constexpr):
+        """Zero-atomic k2_exc0 block scorer: loads [BLOCK_B, 32] FP32 elements into registers,
+        evaluates all 10 exponent x 2 preset candidates purely in registers, writes coalesced
+        e_exp [N, 10, B] (fp32) and best_p_mask [N, B] (int16, bit k = sc1 < sc0)."""
+        r = tl.program_id(0)
+        b_offs = tl.program_id(1) * BLOCK_B + tl.arange(0, BLOCK_B)
+        bmask = b_offs < B
+        r64 = r.to(tl.int64)
+
+        u0_int = tl.load(u0_ptr + r).to(tl.int32)
+        scale_bits = (-u0_int + 127) << 23                               # exact IEEE-754 2^(-u0), -u0 in [-118, 127]
+        scale = scale_bits.to(tl.float32, bitcast=True)
+
+        j = tl.arange(0, 32)
+        x = tl.load(x_ptr + r64 * K + b_offs[:, None].to(tl.int64) * 32 + j[None, :],
+                    mask=bmask[:, None], other=0.0)
+        y_s = tl.abs(x) * scale
+        s_y = tl.sum(y_s, axis=1)
+
+        mask_bits = tl.zeros((BLOCK_B,), dtype=tl.int32)
+        g0 = 1.0
+        bit = 1
+        for k in tl.static_range(10):
+            g1 = 1.5 * g0
+            t0 = 2.5 * g0
+            t1 = 2.5 * g1
+
+            hi0 = y_s >= t0
+            n0 = tl.sum(hi0.to(tl.float32), axis=1)
+            sh0 = tl.sum(tl.where(hi0, y_s, 0.0), axis=1)
+            sc0 = g0 * (g0 * (32.0 + 15.0 * n0) - 2.0 * (s_y + 3.0 * sh0))
+
+            hi1 = y_s >= t1
+            n1 = tl.sum(hi1.to(tl.float32), axis=1)
+            sh1 = tl.sum(tl.where(hi1, y_s, 0.0), axis=1)
+            sc1 = g1 * (g1 * (32.0 + 15.0 * n1) - 2.0 * (s_y + 3.0 * sh1))
+
+            p1 = sc1 < sc0
+            e_k = tl.where(p1, sc1, sc0)
+            mask_bits = tl.where(p1, mask_bits | bit, mask_bits)
+            tl.store(e_exp_ptr + (r64 * 10 + k) * B + b_offs.to(tl.int64), e_k, mask=bmask)
+
+            g0 = g0 * 2.0
+            bit = bit * 2
+
+        tl.store(best_p_mask_ptr + r64 * B + b_offs.to(tl.int64), mask_bits.to(tl.int16), mask=bmask)
+
+    @triton.jit
+    def _k2_exc0_pack_kernel(x_ptr, bp_ptr, u_base_ptr, q_packed_ptr, blk_q_sq_ptr,
+                             K, B, BLOCK_B: tl.constexpr):
+        """Packs 32 FP32 elements per block into 8 uint8 bytes (2 bits/elem: bit 0 = mag_hi, bit 1 = sign)
+        and records exact per-block sum(q^2) in FP32 for float64 matrix-level VM norm accumulation."""
+        r = tl.program_id(0)
+        b_offs = tl.program_id(1) * BLOCK_B + tl.arange(0, BLOCK_B)
+        bmask = b_offs < B
+        r64 = r.to(tl.int64)
+
+        u_base = tl.load(u_base_ptr + r).to(tl.int32)
+        bp = tl.load(bp_ptr + r64 * B + b_offs.to(tl.int64), mask=bmask, other=0).to(tl.int32)
+        use_hi = bp & 1
+        p1 = (bp & 2) != 0
+        u_blk = u_base + use_hi
+        g_bits = tl.where(
+            u_blk == -127,
+            tl.where(p1, 0x00600000, 0x00400000),
+            ((u_blk + 127) << 23) | tl.where(p1, 0x00400000, 0),
+        )
+        g_blk = g_bits.to(tl.float32, bitcast=True)
+        thresh = 2.5 * g_blk
+
+        j = tl.arange(0, 32)
+        x = tl.load(x_ptr + r64 * K + b_offs[:, None].to(tl.int64) * 32 + j[None, :],
+                    mask=bmask[:, None], other=0.0)
+        y = tl.abs(x)
+        mag_hi = y >= thresh[:, None]
+        sign = x < 0.0
+
+        q_mag = tl.where(mag_hi, 4.0 * g_blk[:, None], g_blk[:, None])
+        blk_sq = tl.sum(q_mag * q_mag, axis=1)
+        tl.store(blk_q_sq_ptr + r64 * B + b_offs.to(tl.int64), blk_sq, mask=bmask)
+
+        code = mag_hi.to(tl.int32) | (sign.to(tl.int32) << 1)
+        code3 = tl.reshape(code, (BLOCK_B, 8, 4))
+        shifts = (tl.arange(0, 4) * 2)[None, None, :]
+        packed = tl.sum(code3 << shifts, axis=2).to(tl.uint8)
+        jb = tl.arange(0, 8)
+        tl.store(q_packed_ptr + r64 * (K // 4) + b_offs[:, None].to(tl.int64) * 8 + jb[None, :],
+                 packed, mask=bmask[:, None])
+
+    @triton.jit
+    def _k2_exc0_decode_kernel(q_packed_ptr, bp_ptr, u_base_ptr, scale_ptr, out_ptr, ROWS, COLS,
+                               BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr, OUT_BF16: tl.constexpr):
+        """Decode packed 2-bit k2_exc0 stack [C, ROWS, COLS//4] with per-matrix scalar scale [C]
+        directly to BF16 or FP32 [C, ROWS, COLS]."""
+        e = tl.program_id(0)
+        rows = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)
+        cols = tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)
+        rmask = (rows < ROWS)[:, None]
+        cmask = (cols < COLS)[None, :]
+        mask = rmask & cmask
+        e64 = e.to(tl.int64)
+        r64 = rows.to(tl.int64)[:, None]
+
+        p = tl.load(q_packed_ptr + e64 * ROWS * (COLS // 4) + r64 * (COLS // 4) + (cols // 4)[None, :],
+                    mask=mask, other=0).to(tl.int32)
+        shift = ((cols & 3) * 2)[None, :]
+        code = (p >> shift) & 3
+        mag_hi = (code & 1) != 0
+        sign = (code & 2) != 0
+
+        bp = tl.load(bp_ptr + e64 * ROWS * (COLS // 32) + r64 * (COLS // 32) + (cols // 32)[None, :],
+                     mask=mask, other=0).to(tl.int32)
+        u_base = tl.load(u_base_ptr + e64 * ROWS + r64, mask=rmask, other=0).to(tl.int32)
+        use_hi = bp & 1
+        p1 = (bp & 2) != 0
+        u_blk = u_base + use_hi
+        g_bits = tl.where(
+            u_blk == -127,
+            tl.where(p1, 0x00600000, 0x00400000),
+            ((u_blk + 127) << 23) | tl.where(p1, 0x00400000, 0),
+        )
+        g = g_bits.to(tl.float32, bitcast=True)
+        val = tl.where(mag_hi, 4.0 * g, g)
+        val = tl.where(sign, -val, val)
+        sc = tl.load(scale_ptr + e)
+        val = val * sc
+        out_val = val.to(tl.bfloat16) if OUT_BF16 else val
+        tl.store(out_ptr + e64 * ROWS * COLS + r64 * COLS + cols[None, :], out_val, mask=mask)
+
     HAVE_TRITON = True
 except Exception:                                 # no triton (or no GPU backend): the PyTorch path does the work
     HAVE_TRITON = False
@@ -390,9 +521,209 @@ def _quant_2p_exc0_rows(x: torch.Tensor) -> torch.Tensor:
     return torch.where(xb < 0, -q_mag, q_mag).reshape(N, K)
 
 
-def _quant_2p_exc0(W: torch.Tensor, rotate: bool, gain: float = 1.0, vm: bool = False,
-                   _strip_elems: int = 4 << 20) -> torch.Tensor:
-    """Vectorized 2-preset {1.0, 4.0}|{1.5, 6.0} exc0 quantizer over [..., out, in] in FP32 with bounded workspace."""
+def _pack_2p_exc0_rows_torch(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PyTorch reference packer for FP32 [N, K] (K % 32 == 0).
+    Returns (q_packed [N, K//4] uint8, bp [N, K//32] uint8, u_base [N] int16, row_q_sq [N] float64)."""
+    N, K = x.shape
+    B = K // 32
+    dev = x.device
+    xb = x.reshape(N, B, 32)
+    y = xb.abs()
+    rms = torch.sqrt((y * y).mean(dim=(1, 2)))
+    n_exp = _2P_N_EXP
+    u_hi = torch.floor(torch.log2(rms.clamp_min(2.0 ** -126))).clamp(-127 + n_exp - 1, 127)
+    u_0 = u_hi - (n_exp - 1)
+    y_s = y * torch.exp2(-u_0).view(N, 1, 1)
+    g_base, t_base = _2p_grid(dev)
+    M = 2 * n_exp
+    NB = N * B
+    bins_f = torch.bucketize(y_s, t_base, right=True).reshape(NB, 32)
+    ys_f = y_s.reshape(NB, 32)
+    cnt = torch.zeros((NB, M + 1), dtype=torch.float32, device=dev)
+    sy = torch.zeros((NB, M + 1), dtype=torch.float32, device=dev)
+    cnt.scatter_add_(1, bins_f, torch.ones_like(ys_f))
+    sy.scatter_add_(1, bins_f, ys_f)
+    n_hi = cnt[:, 1:].flip(1).cumsum(1).flip(1)
+    s_hi = sy[:, 1:].flip(1).cumsum(1).flip(1)
+    s_y = ys_f.sum(dim=1, keepdim=True)
+    score = g_base * (g_base * (32.0 + 15.0 * n_hi) - 2.0 * (s_y + 3.0 * s_hi))
+    score = score.view(N, B, n_exp, 2)
+    e_exp = torch.minimum(score[..., 0], score[..., 1])
+    best_p = (score[..., 1] < score[..., 0]).long()
+    row_score = torch.minimum(e_exp[:, :, :-1], e_exp[:, :, 1:]).sum(dim=1)
+    k_star = row_score.argmin(dim=1)
+    idx0 = k_star.view(N, 1, 1).expand(N, B, 1)
+    e0 = e_exp.gather(2, idx0).squeeze(2)
+    e1 = e_exp.gather(2, idx0 + 1).squeeze(2)
+    use_hi = (e1 < e0).long()
+    k_blk = k_star.unsqueeze(1) + use_hi
+    p_blk = best_p.gather(2, k_blk.unsqueeze(2)).squeeze(2)
+    u_base = (u_0.to(torch.int32) + k_star.to(torch.int32)).to(torch.int16)
+    bp = (use_hi | (p_blk << 1)).to(torch.uint8)
+    zero_row = rms == 0
+    if zero_row.any():
+        u_base = torch.where(zero_row, torch.full_like(u_base, -127), u_base)
+        bp = torch.where(zero_row.unsqueeze(1), torch.zeros_like(bp), bp)
+    u_blk = u_base.to(torch.int32).unsqueeze(1) + (bp & 1).to(torch.int32)
+    g_blk = (torch.exp2(u_blk.float()) * torch.where((bp & 2) != 0, 1.5, 1.0)).unsqueeze(-1)
+    mag_hi = y >= 2.5 * g_blk
+    sign = xb < 0
+    q_mag = torch.where(mag_hi, 4.0 * g_blk, g_blk)
+    row_q_sq = (q_mag * q_mag).sum(dim=(1, 2), dtype=torch.float64)
+    code = mag_hi.to(torch.uint8) | (sign.to(torch.uint8) << 1)
+    c4 = code.reshape(N, K // 4, 4)
+    q_packed = (c4[..., 0] | (c4[..., 1] << 2) | (c4[..., 2] << 4) | (c4[..., 3] << 6)).contiguous()
+    return q_packed, bp.contiguous(), u_base.contiguous(), row_q_sq
+
+
+def _pack_2p_exc0_rows_triton(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-atomic Triton GPU packer for contiguous FP32 [N, K] (K % 32 == 0).
+    Returns (q_packed [N, K//4] uint8, bp [N, K//32] uint8, u_base [N] int16, row_q_sq [N] float64)."""
+    N, K = x.shape
+    B = K // 32
+    dev = x.device
+    xc = x.contiguous()
+    rms = torch.linalg.vector_norm(xc, dim=1) * (K ** -0.5)
+    zero_row = rms == 0
+    n_exp = _2P_N_EXP
+    u_hi = torch.floor(torch.log2(rms.clamp_min(2.0 ** -126))).clamp(-127 + n_exp - 1, 127)
+    u_0 = (u_hi - (n_exp - 1)).to(torch.int32).contiguous()
+
+    e_exp = torch.empty((N, n_exp, B), dtype=torch.float32, device=dev)
+    best_p_mask = torch.empty((N, B), dtype=torch.int16, device=dev)
+    block_b = 16
+    grid = (N, triton.cdiv(B, block_b))
+    _k2_exc0_scores_kernel[grid](xc, u_0, e_exp, best_p_mask, K, B, BLOCK_B=block_b, num_warps=1)
+
+    row_score = torch.minimum(e_exp[:, :-1, :], e_exp[:, 1:, :]).sum(dim=2, dtype=torch.float64)
+    k_star = row_score.argmin(dim=1)                                               # [N]
+    idx0 = k_star.view(N, 1, 1).expand(N, 1, B)
+    e0 = e_exp.gather(1, idx0).squeeze(1)                                          # [N, B]
+    e1 = e_exp.gather(1, idx0 + 1).squeeze(1)                                      # [N, B]
+    use_hi = (e1 < e0).to(torch.int16)                                             # [N, B]
+    k_blk = k_star.to(torch.int16).unsqueeze(1) + use_hi                           # [N, B]
+    p_blk = ((best_p_mask >> k_blk) & 1).to(torch.uint8)                           # [N, B]
+    bp = (use_hi.to(torch.uint8) | (p_blk << 1)).contiguous()
+    u_base = (u_0 + k_star.to(torch.int32)).to(torch.int16).contiguous()
+    if zero_row.any():
+        u_base = torch.where(zero_row, torch.full_like(u_base, -127), u_base).contiguous()
+        bp = torch.where(zero_row.unsqueeze(1), torch.zeros_like(bp), bp).contiguous()
+
+    q_packed = torch.empty((N, K // 4), dtype=torch.uint8, device=dev)
+    blk_q_sq = torch.empty((N, B), dtype=torch.float32, device=dev)
+    _k2_exc0_pack_kernel[grid](xc, bp, u_base, q_packed, blk_q_sq, K, B, BLOCK_B=block_b, num_warps=1)
+    row_q_sq = blk_q_sq.sum(dim=1, dtype=torch.float64)
+    return q_packed, bp, u_base, row_q_sq
+
+
+def pack_2p_exc0(W: torch.Tensor, rotate: bool = True,
+                 _strip_elems: int = 96 << 20) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack [..., out, in] (in % 32 == 0) into 2-bit k2_exc0 representation with per-matrix VM scale.
+    Returns (q_packed [..., out, in//4] uint8, bp [..., out, in//32] uint8,
+             u_base [..., out] int16, vm_scale [...] float32).
+    Uses zero-atomic Triton kernels on CUDA when available, PyTorch fallback otherwise."""
+    if W.ndim < 2 or W.shape[-1] % 32 != 0:
+        raise ValueError(f"2p_exc0 requires [..., out, in] with in % 32 == 0, got {tuple(W.shape)}")
+    prefix = W.shape[:-2]
+    R, K = W.shape[-2], W.shape[-1]
+    B = K // 32
+    W3 = W.reshape(-1, R, K)
+    C = W3.shape[0]
+    dev = W.device
+    use_triton = W.is_cuda and HAVE_TRITON
+    pack_rows = _pack_2p_exc0_rows_triton if use_triton else _pack_2p_exc0_rows_torch
+
+    q_packed = torch.empty((C, R, K // 4), dtype=torch.uint8, device=dev)
+    bp = torch.empty((C, R, B), dtype=torch.uint8, device=dev)
+    u_base = torch.empty((C, R), dtype=torch.int16, device=dev)
+    vm_scale = torch.empty((C,), dtype=torch.float32, device=dev)
+
+    strip_elems = max(K, _strip_elems if use_triton else min(_strip_elems, 4 << 20))
+    if R * K <= strip_elems:
+        c_step = max(1, strip_elems // (R * K))
+        for c0 in range(0, C, c_step):
+            c1 = min(C, c0 + c_step)
+            x_raw = W3[c0:c1].float()
+            w_sq = torch.linalg.vector_norm(x_raw, dim=(1, 2), dtype=torch.float64) ** 2
+            x = wht32(x_raw) if rotate else x_raw
+            qp, bpc, ubc, rq_sq = pack_rows(x.reshape(-1, K))
+            cc = c1 - c0
+            q_packed[c0:c1] = qp.view(cc, R, K // 4)
+            bp[c0:c1] = bpc.view(cc, R, B)
+            u_base[c0:c1] = ubc.view(cc, R)
+            q_sq = rq_sq.view(cc, R).sum(dim=1)
+            vm_scale[c0:c1] = torch.sqrt(w_sq / q_sq.clamp_min(1e-300)).to(torch.float32)
+    else:
+        row_step = max(1, strip_elems // K)
+        for c in range(C):
+            w_sq = torch.zeros((), dtype=torch.float64, device=dev)
+            q_sq = torch.zeros((), dtype=torch.float64, device=dev)
+            for r0 in range(0, R, row_step):
+                r1 = min(R, r0 + row_step)
+                x_raw = W3[c, r0:r1].float()
+                w_sq += torch.linalg.vector_norm(x_raw, dtype=torch.float64) ** 2
+                x = wht32(x_raw) if rotate else x_raw
+                qp, bpc, ubc, rq_sq = pack_rows(x)
+                q_packed[c, r0:r1] = qp
+                bp[c, r0:r1] = bpc
+                u_base[c, r0:r1] = ubc
+                q_sq += rq_sq.sum()
+            vm_scale[c] = torch.sqrt(w_sq / q_sq.clamp_min(1e-300)).to(torch.float32)
+    return (q_packed.reshape(*prefix, R, K // 4),
+            bp.reshape(*prefix, R, B),
+            u_base.reshape(*prefix, R),
+            vm_scale.reshape(*prefix))
+
+
+def _decode_2p_exc0_torch(q_packed: torch.Tensor, bp: torch.Tensor, u_base: torch.Tensor,
+                          scale: torch.Tensor, dtype=torch.bfloat16) -> torch.Tensor:
+    """PyTorch reference decoder for 2-bit k2_exc0 stack [C, R, K//4]."""
+    C, R, qcols = q_packed.shape
+    K = qcols * 4
+    B = K // 32
+    dev = q_packed.device
+    shifts = torch.tensor([0, 2, 4, 6], dtype=torch.uint8, device=dev)
+    codes = ((q_packed.unsqueeze(-1) >> shifts) & 3).reshape(C, R, B, 32)
+    mag_hi = (codes & 1) != 0
+    sign = (codes & 2) != 0
+    u_blk = u_base.to(torch.int32).unsqueeze(-1) + (bp & 1).to(torch.int32)
+    g_blk = (torch.exp2(u_blk.float()) * torch.where((bp & 2) != 0, 1.5, 1.0)).unsqueeze(-1)
+    val = torch.where(mag_hi, 4.0 * g_blk, g_blk)
+    val = torch.where(sign, -val, val)
+    return (val.reshape(C, R, K) * scale.float().view(C, 1, 1)).to(dtype)
+
+
+def decode_2p_exc0(q_packed: torch.Tensor, bp: torch.Tensor, u_base: torch.Tensor,
+                   scale: float | torch.Tensor = 1.0, dtype=torch.bfloat16) -> torch.Tensor:
+    """Decode packed 2-bit k2_exc0 representation [..., R, K//4] into [..., R, K] of `dtype`
+    (BF16 or FP32 via Triton on CUDA, PyTorch reference otherwise)."""
+    prefix = q_packed.shape[:-2]
+    R, qcols = q_packed.shape[-2], q_packed.shape[-1]
+    K = qcols * 4
+    B = K // 32
+    dev = q_packed.device
+    qp3 = q_packed.reshape(-1, R, qcols)
+    C = qp3.shape[0]
+    bp3 = bp.reshape(C, R, B)
+    ub2 = u_base.reshape(C, R)
+    if isinstance(scale, (int, float)):
+        sc1 = torch.full((C,), float(scale), dtype=torch.float32, device=dev)
+    else:
+        sc1 = scale.to(device=dev, dtype=torch.float32).reshape(C)
+    if qp3.is_cuda and HAVE_TRITON and dtype in (torch.bfloat16, torch.float32):
+        out = torch.empty((C, R, K), dtype=dtype, device=dev)
+        grid = (C, triton.cdiv(R, 32), triton.cdiv(K, 256))
+        _k2_exc0_decode_kernel[grid](
+            qp3.contiguous(), bp3.contiguous(), ub2.contiguous(), sc1.contiguous(), out,
+            R, K, BLOCK_R=32, BLOCK_C=256, OUT_BF16=(dtype == torch.bfloat16),
+        )
+        return out.reshape(*prefix, R, K)
+    return _decode_2p_exc0_torch(qp3, bp3, ub2, sc1, dtype=dtype).reshape(*prefix, R, K)
+
+
+def _quant_2p_exc0_ref(W: torch.Tensor, rotate: bool, gain: float = 1.0, vm: bool = False,
+                       _strip_elems: int = 4 << 20) -> torch.Tensor:
+    """Reference PyTorch 2-preset {1.0, 4.0}|{1.5, 6.0} exc0 quantizer over [..., out, in] in FP32."""
     if W.ndim < 2 or W.shape[-1] % 32 != 0:
         raise ValueError(f"2p_exc0 requires [..., out, in] with in % 32 == 0, got {tuple(W.shape)}")
     shape = W.shape
@@ -441,6 +772,15 @@ def _quant_2p_exc0(W: torch.Tensor, rotate: bool, gain: float = 1.0, vm: bool = 
             scale = torch.sqrt(w_sq / q_sq.clamp_min(1e-300)).to(torch.float32)
             out[c] = (q_mat * scale).to(out.dtype)
     return out.reshape(shape)
+
+
+def _quant_2p_exc0(W: torch.Tensor, rotate: bool, gain: float = 1.0, vm: bool = False,
+                   _strip_elems: int = 4 << 20) -> torch.Tensor:
+    """Vectorized 2-preset {1.0, 4.0}|{1.5, 6.0} exc0 quantizer over [..., out, in] in FP32 with bounded workspace."""
+    if W.is_cuda and HAVE_TRITON and W.dtype in (torch.bfloat16, torch.float32):
+        qp, bp, ub, vm_scale = pack_2p_exc0(W, rotate=rotate, _strip_elems=max(_strip_elems, 48 << 20))
+        return decode_2p_exc0(qp, bp, ub, vm_scale if vm else gain, dtype=W.dtype)
+    return _quant_2p_exc0_ref(W, rotate=rotate, gain=gain, vm=vm, _strip_elems=_strip_elems)
 
 
 def quant_wht32_2p_exc0(W: torch.Tensor, gain: float = 1.0, vm: bool = False) -> torch.Tensor:
